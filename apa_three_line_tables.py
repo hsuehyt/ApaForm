@@ -1,10 +1,17 @@
+"""
+Batch-convert .xlsx / .docx tables to APA-style three-line tables.
+
+Word: each cell gets top only on row 0, bottom on the last header row and on the
+last table row (so a single-row header keeps both top and bottom in one pass).
+Excel: same rule using worksheet row indices (min_row / header_bottom / max_row).
+"""
+
 from __future__ import annotations
 
 import argparse
-import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Optional, Tuple
+from typing import Iterable, Tuple
 
 
 def _iter_files(root: Path, exts: Tuple[str, ...]) -> Iterable[Path]:
@@ -31,11 +38,7 @@ def _style_xlsx(path: Path, *, header_rows: int = 1) -> bool:
     thin = Side(style="thin", color="000000")
     none = Side(style=None)
 
-    def border(
-        *,
-        top: bool = False,
-        bottom: bool = False,
-    ) -> Border:
+    def border(*, top: bool = False, bottom: bool = False) -> Border:
         return Border(
             left=none,
             right=none,
@@ -55,38 +58,21 @@ def _style_xlsx(path: Path, *, header_rows: int = 1) -> bool:
         min_row = ws.min_row
         max_row = ws.max_row
 
-        # Wipe all borders in used range
         for row in ws.iter_rows(min_row=min_row, max_row=max_row, min_col=min_col, max_col=max_col):
             for cell in row:
-                if cell.border != Border():
-                    cell.border = Border(left=none, right=none, top=none, bottom=none)
-                    changed = True
-                else:
-                    # Ensure no vertical borders even if default differs
-                    if cell.border.left.style or cell.border.right.style or cell.border.top.style or cell.border.bottom.style:
-                        cell.border = Border(left=none, right=none, top=none, bottom=none)
-                        changed = True
+                cell.border = Border(left=none, right=none, top=none, bottom=none)
+                changed = True
 
-        # Apply three-line table borders: top line, header separator, bottom line
         header_bottom_row = min(max_row, min_row + max(1, header_rows) - 1)
 
-        # Top line across first row
-        for c in range(min_col, max_col + 1):
-            cell = ws.cell(row=min_row, column=c)
-            cell.border = border(top=True, bottom=False)
-            changed = True
-
-        # Header separator line (bottom border on last header row)
-        for c in range(min_col, max_col + 1):
-            cell = ws.cell(row=header_bottom_row, column=c)
-            cell.border = border(top=False, bottom=True)
-            changed = True
-
-        # Bottom line across last row
-        for c in range(min_col, max_col + 1):
-            cell = ws.cell(row=max_row, column=c)
-            cell.border = border(top=False, bottom=True)
-            changed = True
+        for r in range(min_row, max_row + 1):
+            want_top = r == min_row
+            want_bottom = (r == header_bottom_row) or (r == max_row)
+            for c in range(min_col, max_col + 1):
+                ws.cell(row=r, column=c).border = border(
+                    top=want_top, bottom=want_bottom
+                )
+                changed = True
 
     if changed:
         wb.save(path)
@@ -98,8 +84,20 @@ def _style_xlsx(path: Path, *, header_rows: int = 1) -> bool:
 # --------------------------
 
 
+def _clear_docx_tbl_borders(table) -> None:
+    """Remove table-level borders so per-cell tcBorders control the three lines."""
+    from docx.oxml.ns import qn
+
+    tbl = table._tbl
+    tblPr = tbl.tblPr
+    if tblPr is None:
+        return
+    tbl_borders = tblPr.find(qn("w:tblBorders"))
+    if tbl_borders is not None:
+        tblPr.remove(tbl_borders)
+
+
 def _set_tc_borders(tc, *, top: bool, bottom: bool) -> None:
-    # Based on OOXML <w:tcBorders>. We explicitly remove left/right/inside borders.
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
 
@@ -116,7 +114,7 @@ def _set_tc_borders(tc, *, top: bool, bottom: bool) -> None:
             tcBorders.append(el)
         if enable:
             el.set(qn("w:val"), "single")
-            el.set(qn("w:sz"), "8")  # ~1pt
+            el.set(qn("w:sz"), "8")
             el.set(qn("w:space"), "0")
             el.set(qn("w:color"), "000000")
         else:
@@ -145,27 +143,18 @@ def _style_docx(path: Path, *, header_rows: int = 1) -> bool:
         rows = table.rows
         if not rows:
             continue
+        _clear_docx_tbl_borders(table)
         n_rows = len(rows)
         n_cols = len(table.columns)
         header_bottom_idx = min(n_rows - 1, max(0, header_rows - 1))
+        last_idx = n_rows - 1
 
-        # Clear all borders first (top/bottom False), and remove verticals.
         for r in range(n_rows):
             for c in range(n_cols):
-                _set_tc_borders(rows[r].cells[c], top=False, bottom=False)
+                want_top = r == 0
+                want_bottom = (r == header_bottom_idx) or (r == last_idx)
+                _set_tc_borders(rows[r].cells[c], top=want_top, bottom=want_bottom)
         changed = True
-
-        # Top border on first row
-        for c in range(n_cols):
-            _set_tc_borders(rows[0].cells[c], top=True, bottom=False)
-
-        # Header separator: bottom border on last header row
-        for c in range(n_cols):
-            _set_tc_borders(rows[header_bottom_idx].cells[c], top=False, bottom=True)
-
-        # Bottom border on last row
-        for c in range(n_cols):
-            _set_tc_borders(rows[n_rows - 1].cells[c], top=False, bottom=True)
 
     if changed:
         document.save(path)
@@ -214,29 +203,24 @@ def main() -> int:
 
     for p in targets:
         try:
+            if args.dry_run:
+                print(f"[DRY] would process: {p}")
+                res.skipped += 1
+                continue
             if p.suffix.lower() == ".xlsx":
-                if args.dry_run:
-                    # Can't know without loading; just report.
-                    print(f"[DRY] would process: {p}")
-                    res.skipped += 1
+                if _style_xlsx(p, header_rows=header_rows):
+                    print(f"[OK] styled: {p}")
+                    res.changed += 1
                 else:
-                    if _style_xlsx(p, header_rows=header_rows):
-                        print(f"[OK] styled: {p}")
-                        res.changed += 1
-                    else:
-                        print(f"[SKIP] unchanged: {p}")
-                        res.skipped += 1
+                    print(f"[SKIP] unchanged: {p}")
+                    res.skipped += 1
             elif p.suffix.lower() == ".docx":
-                if args.dry_run:
-                    print(f"[DRY] would process: {p}")
-                    res.skipped += 1
+                if _style_docx(p, header_rows=header_rows):
+                    print(f"[OK] styled: {p}")
+                    res.changed += 1
                 else:
-                    if _style_docx(p, header_rows=header_rows):
-                        print(f"[OK] styled: {p}")
-                        res.changed += 1
-                    else:
-                        print(f"[SKIP] unchanged: {p}")
-                        res.skipped += 1
+                    print(f"[SKIP] unchanged: {p}")
+                    res.skipped += 1
         except Exception as e:
             print(f"[FAIL] {p} :: {e}")
             res.failed += 1
@@ -249,4 +233,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
